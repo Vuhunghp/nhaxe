@@ -18,6 +18,7 @@ const icons = {
  list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1"/>',
  grid:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
  share:'<circle cx="5" cy="12" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="19" cy="19" r="3"/><path d="m8 10 8-4M8 14l8 4"/>',
+ trash:'<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>',
  x:'<path d="m6 6 12 12M18 6 6 18"/>', copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>'
 };
 function icon(name){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(icons[name]||icons.file)+'</svg>';}
@@ -54,13 +55,20 @@ function render(){
  $('total').textContent=files.length;$('size').textContent=formatSize(files.reduce((s,f)=>s+f.size,0));$('updated').textContent=files.length?formatDate(Math.max(...files.map(f=>Date.parse(f.created)))):'—';
  for(const key of Object.keys(labels))$('nav-'+key).textContent=key==='all'?files.length:files.filter(f=>group(f.name)===key).length;
  $('crumb').textContent=$('section-title').textContent=labels[category];$('results').textContent=loaded?filtered.length+' tài liệu':'Chưa tải được danh sách';
- const box=$('files');box.replaceChildren();box.classList.toggle('grid',grid);
+ const box=$('files');box.replaceChildren();box.classList.toggle('grid',grid);box.classList.toggle('admin-mode',Boolean(token));
  if(!filtered.length){const empty=el('div','empty'),symbol=el('div','empty-symbol');symbol.innerHTML=icon('folder');empty.append(symbol,el('h3','',loaded?(search?'Không tìm thấy tài liệu':'Chưa có tài liệu'):'Không thể tải thư viện'),el('p','',loaded?(search?'Hãy thử một từ khóa khác.':'Tài liệu sẽ xuất hiện ở đây khi quản trị viên tải lên.'):'Kiểm tra kết nối hoặc cấu hình GitHub Pages.'));box.append(empty);return;}
  const head=el('div','table-head');['Tên tài liệu','Dung lượng','Ngày tải lên','Thao tác'].forEach(x=>head.append(el('span','',x)));box.append(head);
  for(const f of filtered){
   const row=el('article','file-row'),name=el('div','file-name'),type=el('div','file-icon '+group(f.name));type.innerHTML=icon(group(f.name)==='image'?'image':'file');type.append(el('span','',ext(f.name).toUpperCase()));
   const text=el('div');const title=el('strong','',f.name);title.title=f.name;text.append(title,el('small','',ext(f.name).toUpperCase()+' · '+formatSize(f.size)));name.append(type,text);
-  const actions=el('div','actions');actions.append(action('share','Chia sẻ '+f.name,()=>openShare(f)),anchorDownload(f));row.append(name,el('span','file-meta',formatSize(f.size)),el('span','file-meta',formatDate(f.created)),actions);box.append(row);
+  const actions=el('div','actions');actions.append(action('share','Chia sẻ '+f.name,()=>openShare(f)),anchorDownload(f));
+  if(token){
+   const remove=action('trash','Xóa '+f.name,()=>deleteFile(f));
+   remove.classList.add('delete-btn');
+   remove.disabled=busy;
+   actions.append(remove);
+  }
+  row.append(name,el('span','file-meta',formatSize(f.size)),el('span','file-meta',formatDate(f.created)),actions);box.append(row);
  }
 }
 function openShare(f){selected=f;$('share-name').textContent=f.name;$('share-url').value=shareUrl(f);$('direct-url').value=rawUrl(f);$('download-share').href=sameOrigin(f);$('download-share').download=f.name;if(!$('share-dialog').open)$('share-dialog').showModal();}
@@ -81,9 +89,9 @@ async function api(path,method='GET',body,auth=token){
  return r.status===204?null:r.json();
 }
 function showLogin(){if(!configured()){toast('Cần cấu hình owner, repository và admin trong config.json.');return;}$('token').value='';errorAt('login-error','');$('login-dialog').showModal();}
-function authUI(){$('admin-label').textContent=token?'Đăng xuất':'Quản trị viên';}
+function authUI(){$('admin-label').textContent=token?'Đăng xuất':'Quản trị viên';render();}
 $('admin-btn').onclick=()=>{if(token){if(busy)return;token='';authUI();queue=[];toast('Đã đăng xuất.');}else showLogin();};
-$('upload-btn').onclick=()=>{if(!token){showLogin();return;}openUpload();};
+$('upload-btn').onclick=()=>{if(busy)return;if(!token){showLogin();return;}openUpload();};
 $('login-form').addEventListener('submit',async e=>{
  e.preventDefault();const candidate=$('token').value.trim();if(!candidate)return;
  $('login-submit').disabled=true;errorAt('login-error','');
@@ -140,9 +148,54 @@ async function upload(){
   progress(100,'Đã lưu tất cả tài liệu lên GitHub.');
   files=all;loaded=true;queue=[];render();renderQueue();$('upload-dialog').close();toast('Đã tải lên thành công. GitHub Pages có thể mất vài phút để cập nhật.');
  }catch(e){errorAt('upload-error',e.message);$('progress-text').textContent='Chưa xác nhận commit. Kiểm tra repository trước khi thử lại.';}
- finally{busy=false;$('pick').disabled=false;renderQueue();}
+ finally{busy=false;$('pick').disabled=false;renderQueue();render();}
 }
 $('commit-btn').onclick=upload;
+
+// Admin-only deletion: read the latest manifest, delete the target blob and
+// update the manifest in one commit, then update the branch without force.
+async function deleteFile(f){
+ if(!token||busy||!validFile(f))return;
+ if(!window.confirm('Bạn có chắc muốn xóa tài liệu “'+f.name+'”?\n\nTệp sẽ bị xóa khỏi nhánh hiện tại và danh sách công khai. Bản cũ có thể còn trong lịch sử GitHub.'))return;
+ busy=true;
+ $('upload-btn').disabled=true;
+ $('admin-btn').disabled=true;
+ render();
+ toast('Đang xóa tài liệu trên GitHub…');
+ try{
+  const root=repoPath(),branch=encodeURIComponent(config.branch);
+  const ref=await api(root+'/git/ref/heads/'+branch);
+  const parent=ref.object.sha;
+  const commit=await api(root+'/git/commits/'+parent);
+  const old=await api(root+'/contents/data/index.json?ref='+encodeURIComponent(parent));
+  const current=getFiles(JSON.parse(decode64(old.content)));
+  const target=current.find(x=>x.id===f.id);
+  if(!target){
+   files=current;loaded=true;
+   toast('Tài liệu không còn trong danh mục GitHub.');
+   return;
+  }
+  if(target.path!==f.path)throw Error('Tài liệu đã thay đổi. Hãy tải lại trang để kiểm tra.');
+  const remaining=current.filter(x=>x.id!==f.id);
+  const manifest=await api(root+'/git/blobs','POST',{content:JSON.stringify({version:1,files:remaining},null,2)+'\n',encoding:'utf-8'});
+  const tree=[
+   {path:target.path,mode:'100644',type:'blob',sha:null},
+   {path:'data/index.json',mode:'100644',type:'blob',sha:manifest.sha}
+  ];
+  const newTree=await api(root+'/git/trees','POST',{base_tree:commit.tree.sha,tree});
+  const newCommit=await api(root+'/git/commits','POST',{message:'DocVault: xóa 1 tài liệu',tree:newTree.sha,parents:[parent]});
+  await api(root+'/git/refs/heads/'+branch,'PATCH',{sha:newCommit.sha,force:false});
+  files=remaining;loaded=true;
+  toast('Đã xóa tài liệu. GitHub Pages có thể mất vài phút để cập nhật.');
+ }catch(e){
+  toast('Chưa xác nhận xóa: '+e.message+' Kiểm tra GitHub rồi thử lại.');
+ }finally{
+  busy=false;
+  $('upload-btn').disabled=false;
+  $('admin-btn').disabled=false;
+  render();
+ }
+}
 async function init(){
  try{
   const r=await fetch('config.json',{cache:'no-store'});if(!r.ok)throw Error('Không đọc được config.json');config=await r.json();
