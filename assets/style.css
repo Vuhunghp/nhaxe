@@ -13,3 +13,16 @@
  .file-list.admin-mode:not(.grid) .table-head,
  .file-list.admin-mode:not(.grid) .file-row{grid-template-columns:minmax(0,1fr) 120px}
 }
+
+/* Encrypted token vault: only the admin dialog is changed. */
+#login-dialog{max-height:calc(100% - 28px);overflow-y:auto}
+#login-dialog .remember-row{display:flex;align-items:center;gap:9px;cursor:pointer;margin:14px 0 5px;font-weight:600}
+#login-dialog #remember-token{width:17px;height:17px;padding:0;flex:none;accent-color:#2563eb;cursor:pointer}
+#vault-create{border:1px solid #dce3ee;border-radius:10px;padding:0 13px;margin:12px 0 16px;background:#f8faff}
+#vault-create .hint{margin-bottom:12px}
+.login-links{display:flex;flex-wrap:wrap;justify-content:center;gap:8px 16px;margin-top:12px}
+.login-links:empty{display:none}
+.link-btn{border:0;background:transparent;color:var(--blue);font:inherit;font-size:13px;padding:4px 0;cursor:pointer}
+.link-btn:hover{text-decoration:underline}
+.link-btn.danger{color:#b42318}
+.link-btn:disabled{opacity:.55;cursor:default}
