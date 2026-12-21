@@ -19,6 +19,7 @@ const icons = {
  grid:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
  share:'<circle cx="5" cy="12" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="19" cy="19" r="3"/><path d="m8 10 8-4M8 14l8 4"/>',
  trash:'<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>',
+ eye:'<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
  x:'<path d="m6 6 12 12M18 6 6 18"/>', copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>'
 };
 function icon(name){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(icons[name]||icons.file)+'</svg>';}
@@ -27,7 +28,7 @@ const groups={pdf:['pdf'],office:['doc','docx','xls','xlsx','ppt','pptx','odt','
 const allowed=new Set(Object.values(groups).flat());
 const labels={all:'Tất cả tài liệu',pdf:'PDF',office:'Văn phòng',image:'Hình ảnh',other:'Khác'};
 let config=null, files=[], category='all', grid=false, token='', queue=[], busy=false, toastTimer, selected=null, loaded=false;
-let authBusy=false, loginMode='token', uploadAfterLogin=false, activeVaultRecord=null;
+let authBusy=false, uploadAfterLogin=false, activeVaultRecord=null, remembered=false;
 const maxFile=20*1024*1024, maxBatch=50*1024*1024;
 const ext=name=>name.split('.').pop().toLowerCase();
 const group=name=>Object.keys(groups).find(k=>groups[k].includes(ext(name)))||'other';
@@ -61,8 +62,8 @@ function render(){
  const head=el('div','table-head');['Tên tài liệu','Dung lượng','Ngày tải lên','Thao tác'].forEach(x=>head.append(el('span','',x)));box.append(head);
  for(const f of filtered){
   const row=el('article','file-row'),name=el('div','file-name'),type=el('div','file-icon '+group(f.name));type.innerHTML=icon(group(f.name)==='image'?'image':'file');type.append(el('span','',ext(f.name).toUpperCase()));
-  const text=el('div');const title=el('strong','',f.name);title.title=f.name;text.append(title,el('small','',ext(f.name).toUpperCase()+' · '+formatSize(f.size)));name.append(type,text);
-  const actions=el('div','actions');actions.append(action('share','Chia sẻ '+f.name,()=>openShare(f)),anchorDownload(f));
+  const text=el('div');const title=el('button','file-title',f.name);title.type='button';title.title='Xem '+f.name;title.setAttribute('aria-label','Xem '+f.name);title.onclick=()=>openPreview(f);text.append(title,el('small','',ext(f.name).toUpperCase()+' · '+formatSize(f.size)));name.append(type,text);
+  const actions=el('div','actions');actions.append(action('eye','Xem trước '+f.name,()=>openPreview(f)),action('share','Chia sẻ '+f.name,()=>openShare(f)),anchorDownload(f));
   if(token){
    const remove=action('trash','Xóa '+f.name,()=>deleteFile(f));
    remove.classList.add('delete-btn');
@@ -72,6 +73,82 @@ function render(){
   row.append(name,el('span','file-meta',formatSize(f.size)),el('span','file-meta',formatDate(f.created)),actions);box.append(row);
  }
 }
+// Preview uses anonymous file fetches, never administrative credentials.
+const officeModern=new Set(['docx','xlsx','pptx']);
+const officeLegacy=new Set(['doc','xls','ppt','odt','ods','odp','rtf']);
+const previewMedia={pdf:'application/pdf',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',gif:'image/gif',webp:'image/webp',bmp:'image/bmp',mp3:'audio/mpeg',wav:'audio/wav',mp4:'video/mp4',mov:'video/quicktime'};
+let previewFile=null,previewSerial=0,previewAbort=null,previewObjectUrl=null,previewOfficeFrame=null,previewTimer=null;
+function releasePreview(){
+ previewSerial++;if(previewAbort)previewAbort.abort();previewAbort=null;
+ clearTimeout(previewTimer);previewTimer=null;
+ if(previewObjectUrl)URL.revokeObjectURL(previewObjectUrl);
+ previewObjectUrl=null;previewOfficeFrame=null;$('preview-body').replaceChildren();previewFile=null;
+}
+function previewStatus(message){$('preview-status').textContent=message;$('preview-status').hidden=!message;}
+async function fetchPreviewFile(f,signal){
+ if(f.size>maxFile)throw Error('Tệp vượt giới hạn xem trước 20 MB.');
+ for(const url of [sameOrigin(f),...(configured()?[rawUrl(f)]:[])]){
+  try{
+   const res=await fetch(url,{cache:'no-store',credentials:'omit',signal});
+   if(!res.ok)throw Error('missing');
+   if(!res.body)throw Error('missing body');
+   const reader=res.body.getReader(),out=new Uint8Array(f.size);let pos=0;
+   try{while(true){const {done,value}=await reader.read();if(done)break;if(pos+value.length>out.length){await reader.cancel();throw Error('size mismatch');}out.set(value,pos);pos+=value.length;}}
+   finally{reader.releaseLock();}
+   if(pos!==out.length)throw Error('size mismatch');return out.buffer;
+  }catch(e){if(signal.aborted)throw e;}
+ }
+ throw Error('Tài liệu chưa sẵn sàng hoặc không tải được.');
+}
+function showOfficeOption(f){
+ $('preview-office').href='https://view.officeapps.live.com/op/view.aspx?src='+encodeURIComponent(rawUrl(f));
+ $('preview-office').hidden=false;
+}
+async function openPreview(f){
+ if(!validFile(f))return;
+ releasePreview();const serial=previewSerial;previewFile=f;previewAbort=new AbortController();
+ $('preview-title').textContent=f.name;$('preview-meta').textContent=ext(f.name).toUpperCase()+' · '+formatSize(f.size);
+ $('preview-office').hidden=true;$('preview-office').removeAttribute('href');
+ if(!$('preview-dialog').open)$('preview-dialog').showModal();
+ const type=ext(f.name),body=$('preview-body');
+ if(officeLegacy.has(type)){showOfficeOption(f);previewStatus('Định dạng Office cũ: chọn Mở Office Online để xem ở tab mới (dịch vụ có thể không hỗ trợ), hoặc tải xuống.');return;}
+ if(!officeModern.has(type)&&!previewMedia[type]&&!['txt','csv'].includes(type)){previewStatus('Định dạng này chưa hỗ trợ xem trước. Bạn có thể tải xuống tệp gốc.');return;}
+ previewStatus('Đang tải tài liệu…');
+ try{
+  const bytes=await fetchPreviewFile(f,previewAbort.signal);if(serial!==previewSerial)return;
+  if(officeModern.has(type)){
+   const frame=el('iframe','preview-frame');frame.title='Nội dung '+f.name;frame.setAttribute('sandbox','allow-scripts');frame.setAttribute('referrerpolicy','no-referrer');
+   previewOfficeFrame=frame;showOfficeOption(f);
+   frame.addEventListener('load',()=>{if(serial===previewSerial&&previewOfficeFrame===frame)frame.contentWindow.postMessage({type:'docvault-preview',format:type,buffer:bytes,serial},'*',[bytes]);},{once:true});
+   frame.src='preview.html?v=1.2';body.append(frame);
+   previewStatus('Đang đọc nội dung Office…');
+   previewTimer=setTimeout(()=>{if(serial===previewSerial)previewStatus('Trình xem chưa phản hồi. Hãy thử Mở Office Online hoặc tải xuống.');},20000);
+  } else if(['txt','csv'].includes(type)){
+   const pre=el('pre','preview-text');let text=new TextDecoder().decode(bytes);if(text.length>500000){text=text.slice(0,500000)+'\n\n[Chỉ hiển thị phần đầu — tải xuống để xem toàn bộ.]';}
+   pre.textContent=text;body.append(pre);previewStatus('');
+  }else{
+   previewObjectUrl=URL.createObjectURL(new Blob([bytes],{type:previewMedia[type]}));
+   let node;
+   if(type==='pdf'){
+    node=el('iframe','preview-frame');node.title='PDF '+f.name;node.setAttribute('referrerpolicy','no-referrer');node.src=previewObjectUrl;
+    previewStatus('Nếu trình duyệt không hiển thị PDF, hãy tải xuống tệp gốc.');
+   }else if(previewMedia[type].startsWith('image/')){
+    node=el('img','preview-image');node.alt=f.name;node.src=previewObjectUrl;node.onerror=()=>previewStatus('Không đọc được hình ảnh. Hãy tải xuống tệp gốc.');previewStatus('');
+   }else{
+    node=el(previewMedia[type].startsWith('audio/')?'audio':'video','preview-media');node.controls=true;node.preload='metadata';node.src=previewObjectUrl;node.onerror=()=>previewStatus('Trình duyệt không hỗ trợ codec này. Hãy tải xuống tệp gốc.');previewStatus('');
+   }
+   body.append(node);
+  }
+ }catch(e){if(serial===previewSerial)previewStatus(e.message+' Hãy thử tải xuống tệp gốc.');}
+}
+window.addEventListener('message',event=>{
+ const data=event.data;
+ if(!previewOfficeFrame||event.source!==previewOfficeFrame.contentWindow||!data||data.type!=='docvault-result'||data.serial!==previewSerial)return;
+ clearTimeout(previewTimer);
+ previewStatus(data.ok?'Bản xem nhanh có thể khác định dạng gốc. Tải xuống để xem đầy đủ.':'Không thể hiển thị tài liệu. Thử Mở Office Online hoặc tải xuống.');
+});
+$('preview-download').onclick=()=>{if(previewFile)download(previewFile);};
+$('preview-dialog').addEventListener('close',releasePreview);
 function openShare(f){selected=f;$('share-name').textContent=f.name;$('share-url').value=shareUrl(f);$('direct-url').value=rawUrl(f);$('download-share').href=sameOrigin(f);$('download-share').download=f.name;if(!$('share-dialog').open)$('share-dialog').showModal();}
 $('download-share').addEventListener('click',e=>{e.preventDefault();if(selected)download(selected);});
 async function copy(id){const input=$(id);try{await navigator.clipboard.writeText(input.value);toast('Đã sao chép liên kết.');}catch{input.select();toast('Đã chọn liên kết, nhấn Ctrl+C để sao chép.');}}
@@ -87,134 +164,161 @@ async function api(path,method='GET',body,auth=token){
  if(auth)headers.Authorization='Bearer '+auth;if(body!==undefined)headers['Content-Type']='application/json';
  const r=await fetch('https://api.github.com'+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
  if(!r.ok){const code=r.status;const error=new Error(code===401?'Token không hợp lệ hoặc đã hết hạn.':code===403?'GitHub từ chối quyền truy cập hoặc đã đạt giới hạn API.':code===404?'Không tìm thấy repository, nhánh hoặc tài liệu.':code===409||code===422?'Xung đột cập nhật hoặc GitHub không chấp nhận yêu cầu. Kiểm tra rồi thử lại.':'GitHub trả về lỗi '+code+'.');error.status=code;
-  if(code===401&&token&&auth===token){const record=activeVaultRecord;token='';activeVaultRecord=null;if(record)try{removeVault(record);}catch{}authUI();toast('Token không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.');}
+  if(code===401&&token&&auth===token){const record=activeVaultRecord;token='';activeVaultRecord=null;if(record)try{await removeDeviceVault(record);}catch{}remembered=false;authUI();toast('Token không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.');}
   throw error;}
  return r.status===204?null:r.json();
 }
-// Only encrypted ciphertext, random salt and IV are stored in the browser.
-const vaultIterations=600000;
-function vaultKey(){
+// The automatic-login record is a ciphertext and an opaque, non-exportable
+// CryptoKey persisted together in IndexedDB. It is NOT protection from malicious
+// same-origin JavaScript. No plaintext token or password is written to disk.
+function vaultScope(){
  const path=new URL(location.href).pathname.replace(/\/index\.html$/i,'/').replace(/\/+$/,'')+'/';
- return 'docvault:encrypted-pat:v1:'+JSON.stringify([path,config.owner.toLowerCase(),config.repository.toLowerCase(),config.branch,config.admin.toLowerCase()]);
+ return JSON.stringify([path,config.owner.toLowerCase(),config.repository.toLowerCase(),config.branch,config.admin.toLowerCase()]);
 }
-function vaultAvailable(){
- try{return !!(globalThis.crypto?.subtle&&typeof localStorage!=='undefined'&&typeof localStorage.getItem==='function'&&typeof localStorage.setItem==='function'&&(localStorage.getItem(vaultKey()),true));}catch{return false;}
+const legacyVaultKey=()=> 'docvault:encrypted-pat:v1:'+vaultScope();
+function legacySaved(){try{return !!localStorage.getItem(legacyVaultKey());}catch{return false;}}
+function removeLegacy(){try{localStorage.removeItem(legacyVaultKey());}catch{}}
+function deviceVaultAvailable(){try{return !!(globalThis.crypto?.subtle&&globalThis.indexedDB);}catch{return false;}}
+function openDeviceDB(){
+ return new Promise((resolve,reject)=>{
+  if(!deviceVaultAvailable()){reject(Error('Trình duyệt không hỗ trợ ghi nhớ đăng nhập.'));return;}
+  const req=indexedDB.open('docvault-auto-login-v2',1);
+  let settled=false;
+  const timeout=setTimeout(()=>{settled=true;reject(Error('Không mở được kho đăng nhập.'));},5000);
+  const done=(err,db)=>{if(settled){if(db)db.close();return;}settled=true;clearTimeout(timeout);err?reject(err):resolve(db);};
+  req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('credentials'))req.result.createObjectStore('credentials');};
+  req.onsuccess=()=>done(null,req.result);req.onerror=()=>done(Error('Không mở được kho đăng nhập.'));req.onblocked=()=>done(Error('Kho đăng nhập đang bị khóa.'));
+ });
 }
-function savedVault(){try{return vaultAvailable()?localStorage.getItem(vaultKey()):null;}catch{return null;}}
-function removeVault(expected){
- if(expected!==undefined&&localStorage.getItem(vaultKey())!==expected)return false;
- localStorage.removeItem(vaultKey());return true;
+async function deviceTransaction(mode,operation){
+ const db=await openDeviceDB();
+ try{return await new Promise((resolve,reject)=>{
+  const tx=db.transaction('credentials',mode),store=tx.objectStore('credentials');
+  let result;
+  tx.oncomplete=()=>resolve(result);tx.onabort=()=>reject(tx.error||Error('Không ghi được dữ liệu đăng nhập.'));tx.onerror=()=>{};
+  const req=operation(store);
+  if(req)req.onsuccess=()=>{result=req.result;};
+ });}finally{db.close();}
 }
-function bytesFrom64(value,length){
- if(typeof value!=='string'||value.length>8192)throw Error('Dữ liệu token đã lưu không hợp lệ.');
- const bytes=Uint8Array.from(atob(value),c=>c.charCodeAt(0));
- if(length!==undefined&&bytes.length!==length)throw Error('Dữ liệu token đã lưu không hợp lệ.');
- return bytes;
+async function readDeviceVault(){return (await deviceTransaction('readonly',s=>s.get(vaultScope())))||null;}
+async function saveDeviceVault(candidate){
+ const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(vaultScope())},key,new TextEncoder().encode(candidate));
+ const record={version:2,id:crypto.randomUUID(),key,iv,ciphertext};
+ await deviceTransaction('readwrite',s=>s.put(record,vaultScope()));
+ removeLegacy();remembered=true;return record.id;
 }
-async function deriveVaultKey(password,salt){
- const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);
- return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:vaultIterations,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
-}
-async function sealVault(candidate,password){
- const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),key=await deriveVaultKey(password,salt);
- const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(vaultKey())},key,new TextEncoder().encode(candidate));
- return JSON.stringify({version:1,salt:base64Bytes(salt),iv:base64Bytes(iv),ciphertext:base64Bytes(encrypted)});
-}
-async function openVault(record,password){
+async function decryptDeviceVault(record){
+ if(!record||record.version!==2||typeof record.id!=='string'||!record.key||record.iv?.byteLength!==12||!record.ciphertext||record.ciphertext.byteLength>16400)throw Error('Dữ liệu đăng nhập đã lưu không hợp lệ.');
  try{
-  if(typeof record!=='string'||record.length>12000)throw Error('bad record');
-  const value=JSON.parse(record);
-  if(value.version!==1)throw Error('unsupported');
-  const salt=bytesFrom64(value.salt,16),iv=bytesFrom64(value.iv,12),ciphertext=bytesFrom64(value.ciphertext),key=await deriveVaultKey(password,salt);
-  const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(vaultKey())},key,ciphertext);
+  const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv,additionalData:new TextEncoder().encode(vaultScope())},record.key,record.ciphertext);
   const candidate=new TextDecoder().decode(clear);
   if(!candidate||candidate.length>4096)throw Error('bad token');
   return candidate;
- }catch{throw Error('Mật khẩu mở khóa không đúng hoặc dữ liệu đã lưu bị hỏng. Bạn có thể dùng token khác hoặc xóa token đã lưu.');}
+ }catch{throw Error('Không đọc được token đã lưu. Hãy nhập token mới.');}
 }
-function updateRemember(){
- const enabled=loginMode==='token'&&$('remember-token').checked&&!$('remember-token').disabled;
- $('vault-create').hidden=!enabled;
- for(const id of ['vault-password','vault-confirm']){$(id).disabled=!enabled||authBusy;$(id).required=enabled;if(!enabled)$(id).value='';}
+async function removeDeviceVault(expected){
+ // Compare within one transaction; do not delete a credential updated by another tab.
+ await deviceTransaction('readwrite',store=>{
+  const scope=vaultScope();
+  if(expected===undefined)return store.delete(scope);
+  const req=store.get(scope);req.onsuccess=()=>{if(req.result?.id===expected)store.delete(scope);};
+  return null;
+ });
 }
-function setLoginMode(mode){
- const stored=savedVault(),available=vaultAvailable();
- loginMode=mode==='saved'&&stored?'saved':'token';
- const unlock=loginMode==='saved';
- $('login-intro').textContent=unlock?'Token đã được ghi nhớ trên trình duyệt này.':'Đăng nhập bằng token GitHub của tài khoản được cấp quyền tải lên.';
- $('login-token-panel').hidden=unlock;$('login-unlock-panel').hidden=!unlock;
- $('token').disabled=unlock;$('token').required=!unlock;$('token').value='';
- $('vault-unlock').disabled=!unlock;$('vault-unlock').required=unlock;$('vault-unlock').value='';
- $('remember-token').checked=false;$('remember-token').disabled=!available||unlock;
- $('remember-hint').textContent=available?(stored?'Chọn ghi nhớ để thay thế token đã lưu. Nếu không chọn, token cũ vẫn được giữ.':'Token chỉ giữ trong phiên nếu không chọn ghi nhớ. Chỉ lưu trên máy tính cá nhân.'):'Trình duyệt không hỗ trợ lưu token mã hóa. Bạn vẫn có thể đăng nhập bằng token cho phiên này.';
- $('login-submit').textContent=unlock?'Mở khóa và xác minh':'Xác minh quyền truy cập';
- $('login-use-token').hidden=!unlock;$('login-use-saved').hidden=unlock||!stored;$('login-forget').hidden=!stored;
- updateRemember();errorAt('login-error','');
+async function verifyCandidate(candidate){
+ const user=await api('/user','GET',undefined,candidate);
+ if(typeof user.login!=='string'||user.login.toLowerCase()!==config.admin.toLowerCase())throw Error('Tài khoản GitHub này không phải quản trị viên được chỉ định.');
+ const repo=await api(repoPath(),'GET',undefined,candidate);
+ if(repo.private||!repo.permissions?.push)throw Error('Cần repository public và token có quyền ghi (Contents: Read and write).');
+ return user.login;
+}
+function authUI(){
+ $('admin-label').textContent=authBusy?'Đang xác minh…':token?'Đăng xuất':'Quản trị viên';
+ render();
+}
+function authControls(locked){
+ authBusy=locked;
+ for(const id of ['login-submit','login-retry','login-forget','token','admin-btn','upload-btn'])$(id).disabled=locked;
+ $('remember-token').disabled=locked||!deviceVaultAvailable();
+ $('admin-label').textContent=locked?'Đang xác minh…':token?'Đăng xuất':'Quản trị viên';
+}
+function updateLogin(){
+ $('login-retry').hidden=!remembered;$('login-forget').hidden=!remembered&&!legacySaved();
+ $('migration-note').hidden=!legacySaved();
+ $('remember-hint').textContent=deviceVaultAvailable()?'Chỉ chọn trên máy cá nhân. Những lần sau tự đăng nhập, không cần mật khẩu. Mã độc cùng tên miền có thể sử dụng token đã lưu.':'Trình duyệt không hỗ trợ ghi nhớ đăng nhập. Bạn vẫn có thể đăng nhập cho phiên hiện tại.';
 }
 function showLogin(forUpload=false){
  if(!configured()){toast('Cần cấu hình owner, repository và admin trong config.json.');return;}
  if(authBusy||$('login-dialog').open)return;
- uploadAfterLogin=forUpload;
- setLoginMode(savedVault()?'saved':'token');
- $('login-dialog').showModal();
+ uploadAfterLogin=forUpload;$('token').value='';$('remember-token').checked=false;$('remember-token').disabled=!deviceVaultAvailable();
+ updateLogin();errorAt('login-error','');$('login-dialog').showModal();
 }
-function authUI(){$('admin-label').textContent=token?'Đăng xuất':'Quản trị viên';render();}
-function authControls(locked){
- authBusy=locked;
- for(const id of ['login-submit','login-use-token','login-use-saved','login-forget'])$(id).disabled=locked;
- $('token').disabled=locked||loginMode!=='token';$('vault-unlock').disabled=locked||loginMode!=='saved';
- $('remember-token').disabled=locked||loginMode!=='token'||!vaultAvailable();
- // Preserve entered passwords until the operation completes.
- const create=loginMode==='token'&&$('remember-token').checked;
- for(const id of ['vault-password','vault-confirm'])$(id).disabled=locked||!create;
-}
-$('remember-token').onchange=updateRemember;
-$('login-use-token').onclick=()=>{if(!authBusy)setLoginMode('token');};
-$('login-use-saved').onclick=()=>{if(!authBusy)setLoginMode('saved');};
-$('login-forget').onclick=()=>{
- if(authBusy||!window.confirm('Xóa token đã ghi nhớ trên trình duyệt này? Bạn sẽ cần nhập lại token GitHub.'))return;
- try{removeVault();setLoginMode('token');toast('Đã xóa token đã ghi nhớ.');}catch{errorAt('login-error','Không thể xóa token đã lưu. Hãy kiểm tra quyền lưu dữ liệu của trình duyệt.');}
-};
-$('login-dialog').addEventListener('cancel',e=>{if(authBusy)e.preventDefault();});
-$('login-dialog').addEventListener('close',()=>{for(const id of ['token','vault-password','vault-confirm','vault-unlock'])$(id).value='';uploadAfterLogin=false;});
-$('admin-btn').onclick=()=>{if(token){if(busy)return;token='';activeVaultRecord=null;authUI();queue=[];toast(savedVault()?'Đã đăng xuất. Token mã hóa vẫn được ghi nhớ.':'Đã đăng xuất.');}else showLogin();};
-$('upload-btn').onclick=()=>{if(busy)return;if(!token){showLogin(true);return;}openUpload();};
-$('login-form').addEventListener('submit',async e=>{
- e.preventDefault();if(authBusy)return;
- const unlock=loginMode==='saved',record=unlock?savedVault():null,remember=!unlock&&$('remember-token').checked;
- let candidate=unlock?'':$('token').value.trim(),password=unlock?$('vault-unlock').value:$('vault-password').value;
- if(unlock&&(!record||!password)){errorAt('login-error','Không tìm thấy token đã lưu hoặc chưa nhập mật khẩu.');return;}
- if(!unlock&&!candidate)return;
- if(remember&&(password.length<12||!password.trim())){errorAt('login-error','Mật khẩu mở khóa cần tối thiểu 12 ký tự và không được chỉ chứa khoảng trắng.');return;}
- if(remember&&password!==$('vault-confirm').value){errorAt('login-error','Hai mật khẩu mở khóa không khớp.');return;}
- errorAt('login-error','');authControls(true);
- let completed=false,expired=false,warning='';
+async function restoreLogin(fromDialog=false){
+ if(!configured()||authBusy||token||!deviceVaultAvailable())return;
+ authControls(true);let record=null,candidate='';
  try{
-  if(unlock)candidate=await openVault(record,password);
-  const user=await api('/user','GET',undefined,candidate);
-  if(user.login.toLowerCase()!==config.admin.toLowerCase())throw Error('Tài khoản GitHub này không phải quản trị viên được chỉ định.');
-  const repo=await api(repoPath(),'GET',undefined,candidate);
-  if(repo.private||!repo.permissions?.push)throw Error('Cần repository public và token có quyền ghi (Contents: Read and write).');
-  activeVaultRecord=unlock?record:null;
-  if(remember){
-   try{const sealed=await sealVault(candidate,password);localStorage.setItem(vaultKey(),sealed);activeVaultRecord=sealed;}
-   catch{warning=' Không thể lưu token mã hóa; bạn vẫn đăng nhập được cho phiên này.';}
+  record=await readDeviceVault();remembered=!!record;
+  if(!record)return;
+  try{candidate=await decryptDeviceVault(record);}catch(e){
+   // Leave the damaged record visible for explicit replacement/forget.
+   throw e;
   }
-  token=candidate;completed=true;authUI();
-  const next=uploadAfterLogin;uploadAfterLogin=false;
-  $('login-dialog').close();toast(warning?'Đã xác minh tài khoản.'+warning:'Đã xác minh tài khoản '+user.login+'.'+(remember?' Đã ghi nhớ token mã hóa.':''));
+  const login=await verifyCandidate(candidate);
+  token=candidate;activeVaultRecord=record.id;
+  const next=fromDialog&&uploadAfterLogin;
+  if(fromDialog&&$('login-dialog').open)$('login-dialog').close();
+  authUI();toast('Đã tự động đăng nhập '+login+'.');
   if(next)openUpload();
  }catch(e){
-  if(unlock&&e.status===401){
-   try{removeVault(record);expired=true;}catch{}
-  }
-  if(expired){setLoginMode('token');errorAt('login-error','Token đã lưu không hợp lệ hoặc đã hết hạn. Hãy nhập token mới.');}
-  else errorAt('login-error',e.message);
- }finally{
-  candidate='';password='';$('token').value='';$('vault-unlock').value='';
-  if(completed||expired){$('vault-password').value='';$('vault-confirm').value='';}
-  authControls(false);
- }
+  if(record&&e.status===401){
+   try{await removeDeviceVault(record.id);remembered=!!(await readDeviceVault());}catch{remembered=true;}
+   const message='Token đã lưu không hợp lệ hoặc đã hết hạn. Hãy nhập token mới.';
+   if(fromDialog)errorAt('login-error',message);else toast(message);
+  }else if(record){
+   const message='Chưa thể tự đăng nhập: '+e.message+' Bạn có thể thử lại hoặc nhập token mới.';
+   if(fromDialog)errorAt('login-error',message);else toast(message);
+  }else if(fromDialog)errorAt('login-error',e.message);
+ }finally{candidate='';authControls(false);updateLogin();authUI();}
+}
+$('login-retry').onclick=()=>restoreLogin(true);
+$('login-forget').onclick=async()=>{
+ if(authBusy||!window.confirm('Xóa token đã ghi nhớ trên trình duyệt này? Bạn sẽ cần nhập lại token GitHub.'))return;
+ authControls(true);
+ try{if(deviceVaultAvailable())await removeDeviceVault();removeLegacy();remembered=false;updateLogin();toast('Đã xóa token đã ghi nhớ.');}
+ catch{errorAt('login-error','Không thể xóa token đã lưu. Hãy kiểm tra quyền lưu dữ liệu của trình duyệt.');}
+ finally{authControls(false);}
+};
+$('login-dialog').addEventListener('cancel',e=>{if(authBusy)e.preventDefault();});
+$('login-dialog').addEventListener('close',()=>{$('token').value='';uploadAfterLogin=false;});
+$('admin-btn').onclick=async()=>{
+ if(authBusy||busy)return;
+ if(!token){showLogin();return;}
+ if(!window.confirm('Đăng xuất và xóa token đã ghi nhớ trên thiết bị này? Nếu chỉ đóng trang, DocVault vẫn ghi nhớ đăng nhập.'))return;
+ authControls(true);
+ try{if(deviceVaultAvailable())await removeDeviceVault();removeLegacy();remembered=false;token='';activeVaultRecord=null;queue=[];toast('Đã đăng xuất và xóa ghi nhớ đăng nhập.');}
+ catch{toast('Không thể xóa token đã lưu. Hãy xóa dữ liệu website trong cài đặt trình duyệt rồi đăng xuất.');}
+ finally{authControls(false);authUI();}
+};
+$('upload-btn').onclick=()=>{if(busy||authBusy)return;if(!token){showLogin(true);return;}openUpload();};
+$('login-form').addEventListener('submit',async e=>{
+ e.preventDefault();if(authBusy)return;
+ let candidate=$('token').value.trim();const remember=$('remember-token').checked&&!$('remember-token').disabled;
+ if(!candidate)return;
+ authControls(true);errorAt('login-error','');
+ try{
+  const login=await verifyCandidate(candidate);
+  let warning='';
+  activeVaultRecord=null;
+  if(remember){try{activeVaultRecord=await saveDeviceVault(candidate);}catch{warning=' Không thể ghi nhớ token; chỉ đăng nhập cho phiên này.';}}
+  else if(remembered||legacySaved()){try{if(deviceVaultAvailable())await removeDeviceVault();removeLegacy();remembered=false;}catch{warning=' Không thể xóa token cũ đã lưu.';}}
+  token=candidate;authUI();
+  const next=uploadAfterLogin;uploadAfterLogin=false;
+  $('login-dialog').close();toast('Đã xác minh '+login+'.'+(remember&&activeVaultRecord?' Đã ghi nhớ đăng nhập.':warning));
+  if(next)openUpload();
+ }catch(e){errorAt('login-error',e.message);}
+ finally{candidate='';$('token').value='';authControls(false);updateLogin();authUI();}
 });
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{if((busy&&b.dataset.close==='upload-dialog')||(authBusy&&b.dataset.close==='login-dialog'))return;$(b.dataset.close).close();});
 $('upload-dialog').addEventListener('cancel',e=>{if(busy)e.preventDefault();});
@@ -318,5 +422,6 @@ async function init(){
   const index=await fetch('data/index.json',{cache:'no-store'});if(!index.ok)throw Error('Không đọc được danh mục tài liệu.');files=getFiles(await index.json());loaded=true;render();
   const id=new URLSearchParams(location.search).get('file');if(id){const found=files.find(f=>f.id===id);if(found)openShare(found);else setAlert('Tài liệu chưa có trong danh mục. Có thể GitHub Pages đang cập nhật hoặc liên kết đã hết hiệu lực.');}
  }catch(e){setAlert(e.message);render();}
+ if(configured())restoreLogin();
 }
 init();
