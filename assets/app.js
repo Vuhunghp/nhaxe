@@ -27,6 +27,7 @@ const groups={pdf:['pdf'],office:['doc','docx','xls','xlsx','ppt','pptx','odt','
 const allowed=new Set(Object.values(groups).flat());
 const labels={all:'Tất cả tài liệu',pdf:'PDF',office:'Văn phòng',image:'Hình ảnh',other:'Khác'};
 let config=null, files=[], category='all', grid=false, token='', queue=[], busy=false, toastTimer, selected=null, loaded=false;
+let authBusy=false, loginMode='token', uploadAfterLogin=false, activeVaultRecord=null;
 const maxFile=20*1024*1024, maxBatch=50*1024*1024;
 const ext=name=>name.split('.').pop().toLowerCase();
 const group=name=>Object.keys(groups).find(k=>groups[k].includes(ext(name)))||'other';
@@ -85,25 +86,137 @@ async function api(path,method='GET',body,auth=token){
  const headers={'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'};
  if(auth)headers.Authorization='Bearer '+auth;if(body!==undefined)headers['Content-Type']='application/json';
  const r=await fetch('https://api.github.com'+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),cache:'no-store'});
- if(!r.ok){const code=r.status;throw new Error(code===401?'Token không hợp lệ hoặc đã hết hạn.':code===403?'GitHub từ chối quyền truy cập hoặc đã đạt giới hạn API.':code===404?'Không tìm thấy repository, nhánh hoặc tài liệu.':code===409||code===422?'Xung đột cập nhật hoặc GitHub không chấp nhận yêu cầu. Kiểm tra rồi thử lại.':'GitHub trả về lỗi '+code+'.');}
+ if(!r.ok){const code=r.status;const error=new Error(code===401?'Token không hợp lệ hoặc đã hết hạn.':code===403?'GitHub từ chối quyền truy cập hoặc đã đạt giới hạn API.':code===404?'Không tìm thấy repository, nhánh hoặc tài liệu.':code===409||code===422?'Xung đột cập nhật hoặc GitHub không chấp nhận yêu cầu. Kiểm tra rồi thử lại.':'GitHub trả về lỗi '+code+'.');error.status=code;
+  if(code===401&&token&&auth===token){const record=activeVaultRecord;token='';activeVaultRecord=null;if(record)try{removeVault(record);}catch{}authUI();toast('Token không hợp lệ hoặc đã hết hạn. Hãy đăng nhập lại.');}
+  throw error;}
  return r.status===204?null:r.json();
 }
-function showLogin(){if(!configured()){toast('Cần cấu hình owner, repository và admin trong config.json.');return;}$('token').value='';errorAt('login-error','');$('login-dialog').showModal();}
-function authUI(){$('admin-label').textContent=token?'Đăng xuất':'Quản trị viên';render();}
-$('admin-btn').onclick=()=>{if(token){if(busy)return;token='';authUI();queue=[];toast('Đã đăng xuất.');}else showLogin();};
-$('upload-btn').onclick=()=>{if(busy)return;if(!token){showLogin();return;}openUpload();};
-$('login-form').addEventListener('submit',async e=>{
- e.preventDefault();const candidate=$('token').value.trim();if(!candidate)return;
- $('login-submit').disabled=true;errorAt('login-error','');
+// Only encrypted ciphertext, random salt and IV are stored in the browser.
+const vaultIterations=600000;
+function vaultKey(){
+ const path=new URL(location.href).pathname.replace(/\/index\.html$/i,'/').replace(/\/+$/,'')+'/';
+ return 'docvault:encrypted-pat:v1:'+JSON.stringify([path,config.owner.toLowerCase(),config.repository.toLowerCase(),config.branch,config.admin.toLowerCase()]);
+}
+function vaultAvailable(){
+ try{return !!(globalThis.crypto?.subtle&&typeof localStorage!=='undefined'&&typeof localStorage.getItem==='function'&&typeof localStorage.setItem==='function'&&(localStorage.getItem(vaultKey()),true));}catch{return false;}
+}
+function savedVault(){try{return vaultAvailable()?localStorage.getItem(vaultKey()):null;}catch{return null;}}
+function removeVault(expected){
+ if(expected!==undefined&&localStorage.getItem(vaultKey())!==expected)return false;
+ localStorage.removeItem(vaultKey());return true;
+}
+function bytesFrom64(value,length){
+ if(typeof value!=='string'||value.length>8192)throw Error('Dữ liệu token đã lưu không hợp lệ.');
+ const bytes=Uint8Array.from(atob(value),c=>c.charCodeAt(0));
+ if(length!==undefined&&bytes.length!==length)throw Error('Dữ liệu token đã lưu không hợp lệ.');
+ return bytes;
+}
+async function deriveVaultKey(password,salt){
+ const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);
+ return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:vaultIterations,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function sealVault(candidate,password){
+ const salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12)),key=await deriveVaultKey(password,salt);
+ const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(vaultKey())},key,new TextEncoder().encode(candidate));
+ return JSON.stringify({version:1,salt:base64Bytes(salt),iv:base64Bytes(iv),ciphertext:base64Bytes(encrypted)});
+}
+async function openVault(record,password){
  try{
+  if(typeof record!=='string'||record.length>12000)throw Error('bad record');
+  const value=JSON.parse(record);
+  if(value.version!==1)throw Error('unsupported');
+  const salt=bytesFrom64(value.salt,16),iv=bytesFrom64(value.iv,12),ciphertext=bytesFrom64(value.ciphertext),key=await deriveVaultKey(password,salt);
+  const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:new TextEncoder().encode(vaultKey())},key,ciphertext);
+  const candidate=new TextDecoder().decode(clear);
+  if(!candidate||candidate.length>4096)throw Error('bad token');
+  return candidate;
+ }catch{throw Error('Mật khẩu mở khóa không đúng hoặc dữ liệu đã lưu bị hỏng. Bạn có thể dùng token khác hoặc xóa token đã lưu.');}
+}
+function updateRemember(){
+ const enabled=loginMode==='token'&&$('remember-token').checked&&!$('remember-token').disabled;
+ $('vault-create').hidden=!enabled;
+ for(const id of ['vault-password','vault-confirm']){$(id).disabled=!enabled||authBusy;$(id).required=enabled;if(!enabled)$(id).value='';}
+}
+function setLoginMode(mode){
+ const stored=savedVault(),available=vaultAvailable();
+ loginMode=mode==='saved'&&stored?'saved':'token';
+ const unlock=loginMode==='saved';
+ $('login-intro').textContent=unlock?'Token đã được ghi nhớ trên trình duyệt này.':'Đăng nhập bằng token GitHub của tài khoản được cấp quyền tải lên.';
+ $('login-token-panel').hidden=unlock;$('login-unlock-panel').hidden=!unlock;
+ $('token').disabled=unlock;$('token').required=!unlock;$('token').value='';
+ $('vault-unlock').disabled=!unlock;$('vault-unlock').required=unlock;$('vault-unlock').value='';
+ $('remember-token').checked=false;$('remember-token').disabled=!available||unlock;
+ $('remember-hint').textContent=available?(stored?'Chọn ghi nhớ để thay thế token đã lưu. Nếu không chọn, token cũ vẫn được giữ.':'Token chỉ giữ trong phiên nếu không chọn ghi nhớ. Chỉ lưu trên máy tính cá nhân.'):'Trình duyệt không hỗ trợ lưu token mã hóa. Bạn vẫn có thể đăng nhập bằng token cho phiên này.';
+ $('login-submit').textContent=unlock?'Mở khóa và xác minh':'Xác minh quyền truy cập';
+ $('login-use-token').hidden=!unlock;$('login-use-saved').hidden=unlock||!stored;$('login-forget').hidden=!stored;
+ updateRemember();errorAt('login-error','');
+}
+function showLogin(forUpload=false){
+ if(!configured()){toast('Cần cấu hình owner, repository và admin trong config.json.');return;}
+ if(authBusy||$('login-dialog').open)return;
+ uploadAfterLogin=forUpload;
+ setLoginMode(savedVault()?'saved':'token');
+ $('login-dialog').showModal();
+}
+function authUI(){$('admin-label').textContent=token?'Đăng xuất':'Quản trị viên';render();}
+function authControls(locked){
+ authBusy=locked;
+ for(const id of ['login-submit','login-use-token','login-use-saved','login-forget'])$(id).disabled=locked;
+ $('token').disabled=locked||loginMode!=='token';$('vault-unlock').disabled=locked||loginMode!=='saved';
+ $('remember-token').disabled=locked||loginMode!=='token'||!vaultAvailable();
+ // Preserve entered passwords until the operation completes.
+ const create=loginMode==='token'&&$('remember-token').checked;
+ for(const id of ['vault-password','vault-confirm'])$(id).disabled=locked||!create;
+}
+$('remember-token').onchange=updateRemember;
+$('login-use-token').onclick=()=>{if(!authBusy)setLoginMode('token');};
+$('login-use-saved').onclick=()=>{if(!authBusy)setLoginMode('saved');};
+$('login-forget').onclick=()=>{
+ if(authBusy||!window.confirm('Xóa token đã ghi nhớ trên trình duyệt này? Bạn sẽ cần nhập lại token GitHub.'))return;
+ try{removeVault();setLoginMode('token');toast('Đã xóa token đã ghi nhớ.');}catch{errorAt('login-error','Không thể xóa token đã lưu. Hãy kiểm tra quyền lưu dữ liệu của trình duyệt.');}
+};
+$('login-dialog').addEventListener('cancel',e=>{if(authBusy)e.preventDefault();});
+$('login-dialog').addEventListener('close',()=>{for(const id of ['token','vault-password','vault-confirm','vault-unlock'])$(id).value='';uploadAfterLogin=false;});
+$('admin-btn').onclick=()=>{if(token){if(busy)return;token='';activeVaultRecord=null;authUI();queue=[];toast(savedVault()?'Đã đăng xuất. Token mã hóa vẫn được ghi nhớ.':'Đã đăng xuất.');}else showLogin();};
+$('upload-btn').onclick=()=>{if(busy)return;if(!token){showLogin(true);return;}openUpload();};
+$('login-form').addEventListener('submit',async e=>{
+ e.preventDefault();if(authBusy)return;
+ const unlock=loginMode==='saved',record=unlock?savedVault():null,remember=!unlock&&$('remember-token').checked;
+ let candidate=unlock?'':$('token').value.trim(),password=unlock?$('vault-unlock').value:$('vault-password').value;
+ if(unlock&&(!record||!password)){errorAt('login-error','Không tìm thấy token đã lưu hoặc chưa nhập mật khẩu.');return;}
+ if(!unlock&&!candidate)return;
+ if(remember&&(password.length<12||!password.trim())){errorAt('login-error','Mật khẩu mở khóa cần tối thiểu 12 ký tự và không được chỉ chứa khoảng trắng.');return;}
+ if(remember&&password!==$('vault-confirm').value){errorAt('login-error','Hai mật khẩu mở khóa không khớp.');return;}
+ errorAt('login-error','');authControls(true);
+ let completed=false,expired=false,warning='';
+ try{
+  if(unlock)candidate=await openVault(record,password);
   const user=await api('/user','GET',undefined,candidate);
   if(user.login.toLowerCase()!==config.admin.toLowerCase())throw Error('Tài khoản GitHub này không phải quản trị viên được chỉ định.');
   const repo=await api(repoPath(),'GET',undefined,candidate);
   if(repo.private||!repo.permissions?.push)throw Error('Cần repository public và token có quyền ghi (Contents: Read and write).');
-  token=candidate;authUI();$('login-dialog').close();toast('Đã xác minh tài khoản '+user.login+'.');
- }catch(e){errorAt('login-error',e.message);}finally{$('token').value='';$('login-submit').disabled=false;}
+  activeVaultRecord=unlock?record:null;
+  if(remember){
+   try{const sealed=await sealVault(candidate,password);localStorage.setItem(vaultKey(),sealed);activeVaultRecord=sealed;}
+   catch{warning=' Không thể lưu token mã hóa; bạn vẫn đăng nhập được cho phiên này.';}
+  }
+  token=candidate;completed=true;authUI();
+  const next=uploadAfterLogin;uploadAfterLogin=false;
+  $('login-dialog').close();toast(warning?'Đã xác minh tài khoản.'+warning:'Đã xác minh tài khoản '+user.login+'.'+(remember?' Đã ghi nhớ token mã hóa.':''));
+  if(next)openUpload();
+ }catch(e){
+  if(unlock&&e.status===401){
+   try{removeVault(record);expired=true;}catch{}
+  }
+  if(expired){setLoginMode('token');errorAt('login-error','Token đã lưu không hợp lệ hoặc đã hết hạn. Hãy nhập token mới.');}
+  else errorAt('login-error',e.message);
+ }finally{
+  candidate='';password='';$('token').value='';$('vault-unlock').value='';
+  if(completed||expired){$('vault-password').value='';$('vault-confirm').value='';}
+  authControls(false);
+ }
 });
-document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{if(busy&&b.dataset.close==='upload-dialog')return;$(b.dataset.close).close();});
+document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>{if((busy&&b.dataset.close==='upload-dialog')||(authBusy&&b.dataset.close==='login-dialog'))return;$(b.dataset.close).close();});
 $('upload-dialog').addEventListener('cancel',e=>{if(busy)e.preventDefault();});
 function openUpload(){queue=[];errorAt('upload-error','');$('progress-text').textContent='';$('upload-progress').hidden=true;renderQueue();$('upload-dialog').showModal();}
 function addFiles(list){
@@ -114,7 +227,7 @@ function addFiles(list){
  if(queue.length>=20||queue.reduce((s,x)=>s+x.size,0)+f.size>maxBatch){errors.push(f.name+': vượt giới hạn của lượt tải');continue;}queue.push(f);}
  errorAt('upload-error',errors.join(' · '));renderQueue();
 }
-function renderQueue(){const box=$('queue');box.replaceChildren();queue.forEach((f,i)=>{const row=el('div','queue-row'),text=el('span','',f.name+' · '+formatSize(f.size));row.append(text,action('x','Bỏ '+f.name,()=>{if(!busy){queue.splice(i,1);renderQueue();}}));box.append(row);});$('commit-btn').disabled=busy||queue.length===0;}
+function renderQueue(){const box=$('queue');box.replaceChildren();queue.forEach((f,i)=>{const row=el('div','queue-row'),text=el('span','',f.name+' · '+formatSize(f.size));row.append(text,action('x','Bỏ '+f.name,()=>{if(!busy){queue.splice(i,1);renderQueue();}}));box.append(row);});$('commit-btn').disabled=busy||!token||queue.length===0;}
 $('pick').onchange=e=>{addFiles(e.target.files);e.target.value='';};
 const drop=$('dropzone');['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('drag');}));['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('drag');}));drop.addEventListener('drop',e=>addFiles(e.dataTransfer.files));
 function base64Bytes(buffer){const arr=new Uint8Array(buffer);let s='';for(let i=0;i<arr.length;i+=32768)s+=String.fromCharCode(...arr.subarray(i,i+32768));return btoa(s);}
