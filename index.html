@@ -5,8 +5,8 @@
 <p>Đăng nhập bằng token GitHub của tài khoản được cấp quyền tải lên.</p>
 <label for="token">GitHub Personal Access Token</label><input id="token" type="password" autocomplete="off" placeholder="github_pat_…" maxlength="4096" required>
 <label class="remember-row" for="remember-token"><input id="remember-token" type="checkbox"><span>Ghi nhớ đăng nhập trên thiết bị này</span></label>
-<p id="remember-hint" class="hint">Chỉ chọn trên máy cá nhân. DocVault sẽ tự xác minh token ở những lần mở sau, không cần mật khẩu. Token đã lưu có thể được sử dụng bởi mã độc chạy cùng tên miền.</p>
-<p id="migration-note" class="hint" hidden>Phiên bản 1.1 dùng mật khẩu mở khóa. Nhập token GitHub hợp lệ một lần và chọn ghi nhớ để chuyển sang đăng nhập tự động.</p>
+<p id="remember-hint" class="hint">DocVault sẽ tự xác minh token ở những lần mở sau, không cần mật khẩu.</p>
+<p id="migration-note" class="hint" hidden>Nhập token GitHub hợp lệ một lần và chọn ghi nhớ để chuyển sang đăng nhập tự động.</p>
 <div id="login-error" class="error" role="alert" hidden></div><button class="button primary full" id="login-submit" type="submit">Xác minh quyền truy cập</button>
 <div class="login-links"><button type="button" class="link-btn" id="login-retry" hidden>Thử lại đăng nhập đã lưu</button><button type="button" class="link-btn danger" id="login-forget" hidden>Quên token đã lưu</button></div>
 <a class="help-link" href="https://github.com/settings/personal-access-tokens/new" rel="noopener noreferrer" target="_blank">Tạo token GitHub</a></form></dialog>
