@@ -418,7 +418,6 @@ async function init(){
   const r=await fetch('config.json',{cache:'no-store'});if(!r.ok)throw Error('Không đọc được config.json');config=await r.json();
   if(!config.owner&&location.hostname.endsWith('.github.io')){config.owner=location.hostname.split('.')[0];config.repository=location.pathname.split('/').filter(Boolean)[0]||location.hostname;config.admin=config.admin||config.owner;}
   if(config.title){$('title').textContent=config.title;document.title=config.title+' · DocVault';}
-  if(configured()){$('storage-repo').textContent=config.owner+'/'+config.repository;$('repo-link').href='https://github.com/'+encodeURIComponent(config.owner)+'/'+encodeURIComponent(config.repository);}
   const index=await fetch('data/index.json',{cache:'no-store'});if(!index.ok)throw Error('Không đọc được danh mục tài liệu.');files=getFiles(await index.json());loaded=true;render();
   const id=new URLSearchParams(location.search).get('file');if(id){const found=files.find(f=>f.id===id);if(found)openShare(found);else setAlert('Tài liệu chưa có trong danh mục. Có thể GitHub Pages đang cập nhật hoặc liên kết đã hết hiệu lực.');}
  }catch(e){setAlert(e.message);render();}
