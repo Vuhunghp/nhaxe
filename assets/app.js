@@ -50,13 +50,156 @@ async function download(f){
  catch{if(!configured()){toast('Không tải được tệp. Vui lòng thử lại.');return;}try{let res=await fetch(rawUrl(f));if(!res.ok)throw Error('unavailable');let blob=await res.blob();if(blob.size!==f.size)throw Error('file size mismatch');saveBlob(blob,f.name);}catch{toast('Tệp chưa sẵn sàng. Thử lại sau khi GitHub Pages cập nhật.');}}
 }
 function saveBlob(blob,name){const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
+
+// The report is derived from the current manifest only. No copied student
+// records are written to GitHub, persistent browser storage or another service.
+const summaryRecords=new Map(),summaryLocalFiles=new Map();
+let summaryController=null,summaryRequest=0,summaryPage=0;
+const summaryPageSize=150;
+const searchKey=value=>String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/g,'d').replace(/Đ/g,'D').toLocaleLowerCase('vi').trim();
+const summarySignature=f=>JSON.stringify([f.id,f.path,f.size,f.created,f.updated||'']);
+function fileUpdated(f){const n=Date.parse(f.updated||f.created);return Number.isFinite(n)?n:Date.parse(f.created);}
+function newestDocuments(){
+ return files.map((file,index)=>({file,index})).filter(x=>ext(x.file.name)==='docx').sort((a,b)=>fileUpdated(b.file)-fileUpdated(a.file)||b.index-a.index).map(x=>x.file);
+}
+function rowMatches(row,q){return !q||searchKey(row.join(' ')).includes(q);}
+function documentMatches(f,q){
+ if(!q||searchKey(f.name).includes(q))return true;
+ const rec=summaryRecords.get(f.id);
+ return !!(rec&&rec.signature===summarySignature(f)&&rec.rows?.some(row=>rowMatches(row,q)));
+}
+function appendSummarySource(tbody,f,shown){
+ const tr=el('tr','summary-source'),td=el('td');td.colSpan=6;
+ const wrap=el('div','summary-source-wrap'),btn=el('button','summary-source-btn',f.name);
+ btn.type='button';btn.title='Xem tài liệu gốc';btn.onclick=()=>openPreview(f);
+ wrap.append(btn,el('span','summary-source-date',shown+' dòng · '+formatDate(fileUpdated(f))));td.append(wrap);tr.append(td);tbody.append(tr);
+}
+function renderSummary(){
+ const card=$('summary-card');card.hidden=category!=='all'&&category!=='office';
+ const body=$('summary-body'),q=searchKey($('search').value),docs=newestDocuments();
+ const groups=[];
+ let reading=0,failed=0,empty=0,matchedFiles=0,total=0,truncated=0,visible=0;
+ for(const f of docs){
+  const rec=summaryRecords.get(f.id);
+  if(!rec||rec.signature!==summarySignature(f)||rec.status==='pending'){reading++;continue;}
+  if(rec.status==='error'){failed++;continue;}
+  if(rec.status==='none'){empty++;continue;}
+  if(rec.truncated)truncated++;
+  if(rec.rows.length){matchedFiles++;total+=rec.rows.length;}
+  const rows=!q||searchKey(f.name).includes(q)?rec.rows:rec.rows.filter(row=>rowMatches(row,q));
+  if(rows.length){groups.push({f,rows});visible+=rows.length;}
+ }
+ const messages=[q?visible+' / '+total+' bản ghi':total+' bản ghi',matchedFiles+' tài liệu có dữ liệu'];
+ if(reading)messages.push('Đang đọc '+reading+' DOCX…');
+ if(empty)messages.push(empty+' DOCX không có bảng phù hợp');
+ if(failed)messages.push(failed+' DOCX chưa đọc được');
+ if(truncated)messages.push(truncated+' DOCX vượt giới hạn xem');
+ $('summary-status').textContent=loaded?messages.join(' · '):'Chưa tải được danh mục tài liệu.';
+ $('summary-retry').hidden=failed===0;
+ const pageCount=Math.max(1,Math.ceil(visible/summaryPageSize));
+ summaryPage=Math.min(Math.max(0,summaryPage),pageCount-1);
+ $('summary-pagination').hidden=pageCount<=1;
+ $('summary-prev').disabled=summaryPage===0;$('summary-next').disabled=summaryPage===pageCount-1;
+ $('summary-page-label').textContent='Trang '+(summaryPage+1)+' / '+pageCount;
+ body.replaceChildren();
+ if(!visible){
+  const tr=el('tr'),td=el('td','summary-empty',!loaded?'Chưa tải được danh mục tài liệu.':reading?'Đang đọc dữ liệu từ các báo cáo DOCX…':q?'Không tìm thấy bản ghi phù hợp.':failed?'Chưa đọc được báo cáo. Chọn Đọc lại để thử lại.':'Chưa có dữ liệu từ bảng báo cáo DOCX.');
+  td.colSpan=6;tr.append(td);body.append(tr);return;
+ }
+ let offset=0;const start=summaryPage*summaryPageSize,end=start+summaryPageSize;
+ for(const {f,rows} of groups){
+  const from=Math.max(0,start-offset),to=Math.min(rows.length,end-offset);
+  if(from<to){
+   appendSummarySource(body,f,to-from);
+   for(let i=from;i<to;i++){
+    const tr=el('tr','summary-data '+(i%2?'even':''));
+    tr.dataset.sourceId=f.id;
+    for(const value of rows[i])tr.append(el('td','',value));
+    body.append(tr);
+   }
+  }
+  offset+=rows.length;if(offset>=end)break;
+ }
+}
+function readSummaryFromFrame(buffer,signal){
+ return new Promise((resolve,reject)=>{
+  if(signal.aborted){reject(Error('Đã hủy đọc tài liệu.'));return;}
+  const requestId=++summaryRequest,frame=el('iframe');
+  frame.hidden=true;frame.title='Bộ đọc bảng DOCX';frame.setAttribute('sandbox','allow-scripts');frame.setAttribute('referrerpolicy','no-referrer');
+  let settled=false;
+  const finish=(error,result)=>{
+   if(settled)return;settled=true;
+   clearTimeout(timer);signal.removeEventListener('abort',cancel);window.removeEventListener('message',receive);frame.remove();
+   if(error)reject(error);else resolve(result);
+  };
+  const timer=setTimeout(()=>finish(Error('Hết thời gian đọc bảng.')),22000);
+  const cancel=()=>finish(Error('Đã hủy đọc tài liệu.'));
+  const receive=event=>{
+   const d=event.data;
+   if(event.source!==frame.contentWindow||d?.type!=='docvault-summary-result'||d.requestId!==requestId)return;
+   if(!d.ok||!Array.isArray(d.rows)||d.rows.length>5000||!d.rows.every(r=>Array.isArray(r)&&r.length===6&&r.every(v=>typeof v==='string'&&v.length<=3001))){
+    finish(Error('Không đọc được bảng DOCX.'));return;
+   }
+   finish(null,{rows:d.rows,truncated:!!d.truncated});
+  };
+  signal.addEventListener('abort',cancel,{once:true});window.addEventListener('message',receive);
+  frame.addEventListener('load',()=>{
+   if(settled)return;
+   try{frame.contentWindow.postMessage({type:'docvault-summary-request',requestId,buffer},'*',[buffer]);}catch(e){finish(e);}
+  },{once:true});
+  frame.addEventListener('error',()=>finish(Error('Không mở được bộ đọc DOCX.')),{once:true});
+  frame.src='preview.html?v=1.3';document.body.append(frame);
+ });
+}
+async function syncSummary(uploadedSources=new Map(),retry=false){
+ if(summaryController)summaryController.abort();
+ const docs=newestDocuments(),ids=new Set(docs.map(f=>f.id));
+ for(const id of summaryRecords.keys())if(!ids.has(id))summaryRecords.delete(id);
+ for(const id of summaryLocalFiles.keys())if(!ids.has(id))summaryLocalFiles.delete(id);
+ for(const [id,file] of uploadedSources)if(ids.has(id))summaryLocalFiles.set(id,file);
+ const pending=[];
+ for(const f of docs){
+  const signature=summarySignature(f),rec=summaryRecords.get(f.id);
+  if(rec?.signature===signature&&['ok','none'].includes(rec.status))continue;
+  if(rec?.signature===signature&&rec.status==='error'&&!retry&&!uploadedSources.has(f.id))continue;
+  summaryRecords.set(f.id,{signature,status:'pending',rows:[]});pending.push(f);
+ }
+ summaryPage=0;
+ render();
+ if(!pending.length)return;
+ const controller=new AbortController();summaryController=controller;
+ const signal=controller.signal;
+ for(const f of pending){
+  if(signal.aborted)return;
+  const signature=summarySignature(f),job=new AbortController();
+  const cancel=()=>job.abort();signal.addEventListener('abort',cancel,{once:true});
+  const timer=setTimeout(cancel,45000);
+  try{
+   const local=summaryLocalFiles.get(f.id);
+   const bytes=local?await local.arrayBuffer():await fetchPreviewFile(f,job.signal);
+   if(job.signal.aborted||bytes.byteLength!==f.size)throw Error('Không thể đọc đủ dữ liệu.');
+   const result=await readSummaryFromFrame(bytes,job.signal);
+   if(signal.aborted)return;
+   summaryRecords.set(f.id,{signature,status:result.rows.length?'ok':'none',rows:result.rows,truncated:result.truncated});
+   summaryLocalFiles.delete(f.id);
+  }catch(e){
+   if(signal.aborted)return;
+   summaryRecords.set(f.id,{signature,status:'error',rows:[]});
+  }finally{clearTimeout(timer);signal.removeEventListener('abort',cancel);}
+  if(!signal.aborted)render();
+ }
+ if(summaryController===controller)summaryController=null;
+}
+$('summary-retry').onclick=()=>syncSummary(new Map(),true);
+$('summary-prev').onclick=()=>{summaryPage--;renderSummary();};
+$('summary-next').onclick=()=>{summaryPage++;renderSummary();};
 function render(){
- const search=$('search').value.trim().toLocaleLowerCase('vi'),sort=$('sort').value;
- const filtered=files.filter(f=>(category==='all'||group(f.name)===category)&&f.name.toLocaleLowerCase('vi').includes(search));
- filtered.sort((a,b)=>sort==='name'?a.name.localeCompare(b.name,'vi'):sort==='size'?b.size-a.size:sort==='old'?Date.parse(a.created)-Date.parse(b.created):Date.parse(b.created)-Date.parse(a.created));
- $('total').textContent=files.length;$('size').textContent=formatSize(files.reduce((s,f)=>s+f.size,0));$('updated').textContent=files.length?formatDate(Math.max(...files.map(f=>Date.parse(f.created)))):'—';
+ const search=searchKey($('search').value),sort=$('sort').value;
+ const filtered=files.filter(f=>(category==='all'||group(f.name)===category)&&documentMatches(f,search));
+ filtered.sort((a,b)=>sort==='name'?a.name.localeCompare(b.name,'vi'):sort==='size'?b.size-a.size:sort==='old'?Date.parse(a.created)-Date.parse(b.created):fileUpdated(b)-fileUpdated(a));
  for(const key of Object.keys(labels))$('nav-'+key).textContent=key==='all'?files.length:files.filter(f=>group(f.name)===key).length;
  $('crumb').textContent=$('section-title').textContent=labels[category];$('results').textContent=loaded?filtered.length+' tài liệu':'Chưa tải được danh sách';
+ renderSummary();
  const box=$('files');box.replaceChildren();box.classList.toggle('grid',grid);box.classList.toggle('admin-mode',Boolean(token));
  if(!filtered.length){const empty=el('div','empty'),symbol=el('div','empty-symbol');symbol.innerHTML=icon('folder');empty.append(symbol,el('h3','',loaded?(search?'Không tìm thấy tài liệu':'Chưa có tài liệu'):'Không thể tải thư viện'),el('p','',loaded?(search?'Hãy thử một từ khóa khác.':'Tài liệu sẽ xuất hiện ở đây khi quản trị viên tải lên.'):'Kiểm tra kết nối hoặc cấu hình GitHub Pages.'));box.append(empty);return;}
  const head=el('div','table-head');['Tên tài liệu','Dung lượng','Ngày tải lên','Thao tác'].forEach(x=>head.append(el('span','',x)));box.append(head);
@@ -120,7 +263,7 @@ async function openPreview(f){
    const frame=el('iframe','preview-frame');frame.title='Nội dung '+f.name;frame.setAttribute('sandbox','allow-scripts');frame.setAttribute('referrerpolicy','no-referrer');
    previewOfficeFrame=frame;showOfficeOption(f);
    frame.addEventListener('load',()=>{if(serial===previewSerial&&previewOfficeFrame===frame)frame.contentWindow.postMessage({type:'docvault-preview',format:type,buffer:bytes,serial},'*',[bytes]);},{once:true});
-   frame.src='preview.html?v=1.2';body.append(frame);
+   frame.src='preview.html?v=1.3';body.append(frame);
    previewStatus('Đang đọc nội dung Office…');
    previewTimer=setTimeout(()=>{if(serial===previewSerial)previewStatus('Trình xem chưa phản hồi. Hãy thử Mở Office Online hoặc tải xuống.');},20000);
   } else if(['txt','csv'].includes(type)){
@@ -154,7 +297,7 @@ $('download-share').addEventListener('click',e=>{e.preventDefault();if(selected)
 async function copy(id){const input=$(id);try{await navigator.clipboard.writeText(input.value);toast('Đã sao chép liên kết.');}catch{input.select();toast('Đã chọn liên kết, nhấn Ctrl+C để sao chép.');}}
 $('copy-btn').onclick=()=>copy('share-url');$('copy-direct').onclick=()=>copy('direct-url');
 document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>{category=b.dataset.filter;document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x===b));render();});
-$('search').oninput=render;$('sort').onchange=render;
+$('search').oninput=()=>{summaryPage=0;render();};$('sort').onchange=render;
 function view(v){grid=v;$('list-btn').classList.toggle('selected',!v);$('grid-btn').classList.toggle('selected',v);$('list-btn').setAttribute('aria-pressed',String(!v));$('grid-btn').setAttribute('aria-pressed',String(v));render();}
 $('grid-btn').onclick=()=>view(true);$('list-btn').onclick=()=>view(false);
 function configured(){return config&&/^[a-z\d-]+$/i.test(config.owner)&&/^[a-z\d_.-]+$/i.test(config.repository)&&/^[a-z\d-]+$/i.test(config.admin)&&/^[a-z\d_.-]+$/i.test(config.branch);}
@@ -347,13 +490,14 @@ async function upload(){
   const commit=await api(root+'/git/commits/'+parent);
   const old=await api(root+'/contents/data/index.json?ref='+encodeURIComponent(parent));
   const current=getFiles(JSON.parse(decode64(old.content)));
-  const tree=[], additions=[];
+  const tree=[], additions=[], uploadedSources=new Map();
   for(let i=0;i<queue.length;i++){
    const f=queue[i],id=crypto.randomUUID(),path='data/files/'+id+'.'+ext(f.name);
    progress(10+Math.round(i/queue.length*70),'Đang tải '+(i+1)+'/'+queue.length+': '+f.name);
    const blob=await api(root+'/git/blobs','POST',{content:base64Bytes(await f.arrayBuffer()),encoding:'base64'});
    tree.push({path,mode:'100644',type:'blob',sha:blob.sha});
    additions.push({id,name:f.name,path,size:f.size,created:new Date().toISOString()});
+   if(ext(f.name)==='docx')uploadedSources.set(id,f);
   }
   const all=[...current,...additions];
   const manifest=await api(root+'/git/blobs','POST',{content:JSON.stringify({version:1,files:all},null,2)+'\n',encoding:'utf-8'});
@@ -363,7 +507,7 @@ async function upload(){
   const newCommit=await api(root+'/git/commits','POST',{message:'DocVault: thêm '+additions.length+' tài liệu',tree:newTree.sha,parents:[parent]});
   await api(root+'/git/refs/heads/'+branch,'PATCH',{sha:newCommit.sha,force:false});
   progress(100,'Đã lưu tất cả tài liệu lên GitHub.');
-  files=all;loaded=true;queue=[];render();renderQueue();$('upload-dialog').close();toast('Đã tải lên thành công. GitHub Pages có thể mất vài phút để cập nhật.');
+  files=all;loaded=true;queue=[];syncSummary(uploadedSources,true);renderQueue();$('upload-dialog').close();toast('Đã tải lên thành công. GitHub Pages có thể mất vài phút để cập nhật.');
  }catch(e){errorAt('upload-error',e.message);$('progress-text').textContent='Chưa xác nhận commit. Kiểm tra repository trước khi thử lại.';}
  finally{busy=false;$('pick').disabled=false;renderQueue();render();}
 }
@@ -388,7 +532,7 @@ async function deleteFile(f){
   const current=getFiles(JSON.parse(decode64(old.content)));
   const target=current.find(x=>x.id===f.id);
   if(!target){
-   files=current;loaded=true;
+   files=current;loaded=true;syncSummary(new Map(),true);
    toast('Tài liệu không còn trong danh mục GitHub.');
    return;
   }
@@ -402,7 +546,7 @@ async function deleteFile(f){
   const newTree=await api(root+'/git/trees','POST',{base_tree:commit.tree.sha,tree});
   const newCommit=await api(root+'/git/commits','POST',{message:'DocVault: xóa 1 tài liệu',tree:newTree.sha,parents:[parent]});
   await api(root+'/git/refs/heads/'+branch,'PATCH',{sha:newCommit.sha,force:false});
-  files=remaining;loaded=true;
+  files=remaining;loaded=true;syncSummary(new Map(),true);
   toast('Đã xóa tài liệu. GitHub Pages có thể mất vài phút để cập nhật.');
  }catch(e){
   toast('Chưa xác nhận xóa: '+e.message+' Kiểm tra GitHub rồi thử lại.');
@@ -418,7 +562,7 @@ async function init(){
   const r=await fetch('config.json',{cache:'no-store'});if(!r.ok)throw Error('Không đọc được config.json');config=await r.json();
   if(!config.owner&&location.hostname.endsWith('.github.io')){config.owner=location.hostname.split('.')[0];config.repository=location.pathname.split('/').filter(Boolean)[0]||location.hostname;config.admin=config.admin||config.owner;}
   if(config.title){$('title').textContent=config.title;document.title=config.title+' · DocVault';}
-  const index=await fetch('data/index.json',{cache:'no-store'});if(!index.ok)throw Error('Không đọc được danh mục tài liệu.');files=getFiles(await index.json());loaded=true;render();
+  const index=await fetch('data/index.json',{cache:'no-store'});if(!index.ok)throw Error('Không đọc được danh mục tài liệu.');files=getFiles(await index.json());loaded=true;syncSummary();
   const id=new URLSearchParams(location.search).get('file');if(id){const found=files.find(f=>f.id===id);if(found)openShare(found);else setAlert('Tài liệu chưa có trong danh mục. Có thể GitHub Pages đang cập nhật hoặc liên kết đã hết hiệu lực.');}
  }catch(e){setAlert(e.message);render();}
  if(configured())restoreLogin();

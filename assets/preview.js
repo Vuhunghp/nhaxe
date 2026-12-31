@@ -269,10 +269,93 @@ async function renderPowerPoint(zip){
  }
  select.onchange=()=>show(Number(select.value));prev.onclick=()=>show(index-1);next.onclick=()=>show(index+1);await show(0);
 }
+
+// v1.3: Extract only report table cells, not surrounding title, week or date-range paragraphs.
+// The extractor uses the same bounded OfficeZip/XML reader in this sandbox.
+function reportNormalize(value){
+ return String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/g,'d').replace(/Đ/g,'D').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+}
+const reportHeaders=[
+ new Set(['tt','stt','so tt','so thu tu']),
+ new Set(['sl','so luong','so lan','lan','so lan vi pham']),
+ new Set(['ho ten','ho va ten','ho ten hoc sinh','ho va ten hoc sinh','ten hoc sinh']),
+ new Set(['lop','lop hoc','ten lop']),
+ new Set(['ngay thang','ngay','ngay gio','thoi gian','ngay vi pham','ngay thang nam']),
+ new Set(['ghi chu','ghi chu khac','noi dung ghi chu'])
+];
+function reportCellText(cell){
+ const paras=[];
+ function words(node,depth=0){
+  if(depth>32)return '';
+  if(node.localName==='t')return nodeText(node);
+  if(node.localName==='tab')return ' ';
+  if(node.localName==='br'||node.localName==='cr')return '\n';
+  if(['del','tbl','instrText','rPr','pPr','tcPr'].includes(node.localName))return '';
+  return kids(node).map(n=>words(n,depth+1)).join('');
+ }
+ function collect(node,depth=0){
+  if(depth>16||['tbl','del','tcPr'].includes(node.localName))return;
+  if(node.localName==='p'){paras.push(words(node));return;}
+  for(const n of kids(node))collect(n,depth+1);
+ }
+ collect(cell);return paras.join('\n').trim();
+}
+function reportReadRow(row,previous){
+ const values=[],real=[];
+ // Preserve logical columns, including simple Word vertical merges and spans.
+ for(const cell of kids(row,'tc')){
+  const props=child(cell,'tcPr'),merge=child(props,'vMerge'),rawSpan=Number(attr(child(props,'gridSpan'),'val')||1);
+  const span=Number.isInteger(rawSpan)?Math.max(1,Math.min(rawSpan,30)):1;
+  let value=reportCellText(cell);
+  if(merge&&!value&&attr(merge,'val')!=='restart')value=previous[values.length]||'';
+  values.push(value);real.push(true);
+  for(let i=1;i<span;i++){values.push('');real.push(false);}
+ }
+ return {values,real};
+}
+function reportHeaderMap(values){
+ const map=reportHeaders.map(aliases=>values.findIndex(v=>aliases.has(reportNormalize(v))));
+ // Require actual student name, class and date headers plus a serial/count column.
+ return map[2]>=0&&map[3]>=0&&map[4]>=0&&(map[0]>=0||map[1]>=0)?map:null;
+}
+async function extractParkingRows(zip){
+ const xml=await zip.xml('word/document.xml'),body=child(xml,'body'),rows=[];
+ let matches=0,truncated=false;
+ const tables=desc(body,'tbl');
+ if(tables.length>500)throw Error('Tài liệu có quá nhiều bảng.');
+ for(const table of tables){
+  let mapping=null,previous=[],number=0;
+  for(const row of kids(table,'tr')){
+   const {values}=reportReadRow(row,previous);previous=values;
+   const header=reportHeaderMap(values);
+   if(header){if(!mapping){matches++;number=0;}mapping=header;continue;}
+   if(!mapping)continue;
+   const fields=mapping.map(i=>i>=0?(values[i]||''):'');
+   const name=reportNormalize(fields[2]);
+   if(!name||(!fields[3]&&!fields[4])||['tong','tong cong','cong','tong so','tong so hoc sinh'].includes(name))continue;
+   if(rows.length>=5000){truncated=true;break;}
+   number++;
+   if(mapping[0]<0)fields[0]=String(number);
+   const valuesOut=fields.map(v=>{if(v.length>3000){truncated=true;return v.slice(0,3000)+'…';}return v;});
+   rows.push(valuesOut);
+  }
+  if(rows.length>=5000)break;
+ }
+ return {rows,matches,truncated};
+}
 let accepted=false;
 window.addEventListener('message',async event=>{
  const d=event.data;
- if(accepted||event.source!==parent||d?.type!=='docvault-preview'||!['docx','xlsx','pptx'].includes(d.format)||!(d.buffer instanceof ArrayBuffer))return;
+ if(accepted||event.source!==parent||!(d?.buffer instanceof ArrayBuffer))return;
+ if(d.type==='docvault-summary-request'){
+  accepted=true;
+  try{
+   const result=await extractParkingRows(new OfficeZip(d.buffer));
+   parent.postMessage({type:'docvault-summary-result',requestId:d.requestId,ok:true,...result},'*');
+  }catch(e){parent.postMessage({type:'docvault-summary-result',requestId:d.requestId,ok:false},'*');}
+  return;
+ }
+ if(d.type!=='docvault-preview'||!['docx','xlsx','pptx'].includes(d.format))return;
  accepted=true;content.replaceChildren();
  try{
   const zip=new OfficeZip(d.buffer);
